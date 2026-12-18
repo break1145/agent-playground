@@ -1,0 +1,12 @@
+{
+  "name": "agent-playground",
+  "image": "mcr.microsoft.com/devcontainers/universal:linux",
+  "postCreateCommand": "bash setup.sh",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python"
+      ]
+    }
+  }
+}
