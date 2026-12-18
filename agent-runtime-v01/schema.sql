@@ -8,6 +8,10 @@ CREATE TABLE IF NOT EXISTS turns (
 CREATE INDEX IF NOT EXISTS idx_turns_session_created
     ON turns (session_id, created_at);
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_one_running_per_session
+    ON turns (session_id)
+    WHERE status = 'RUNNING';
+
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
@@ -44,7 +48,8 @@ CREATE TABLE IF NOT EXISTS turn_events (
     event_type TEXT NOT NULL CHECK (event_type IN (
         'text_delta',
         'tool_start',
-        'tool_end',
+        'tool_done',
+        'tool_fail',
         'turn_done',
         'turn_cancelled',
         'error'

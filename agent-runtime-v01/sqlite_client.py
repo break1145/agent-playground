@@ -22,13 +22,30 @@ class SQLiteClient:
         self.timeout = timeout
 
     @asynccontextmanager
-    async def _connect(self) -> AsyncIterator[aiosqlite.Connection]:
+    async def _connect(self, *, isolation_level: str | None = "") -> AsyncIterator[aiosqlite.Connection]:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        async with aiosqlite.connect(self.db_path, timeout=self.timeout) as conn:
+        async with aiosqlite.connect(
+            self.db_path, timeout=self.timeout, isolation_level=isolation_level
+        ) as conn:
             conn.row_factory = aiosqlite.Row
             await conn.execute("PRAGMA foreign_keys = ON;")
             await conn.execute(f"PRAGMA busy_timeout = {int(self.timeout * 1000)};")
             yield conn
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+        """Run multiple SQL statements atomically in a single transaction."""
+        async with self._connect(isolation_level=None) as conn:
+            await conn.execute("BEGIN IMMEDIATE;")
+            try:
+                yield conn
+            except BaseException:
+                if conn.in_transaction:
+                    await conn.execute("ROLLBACK;")
+                raise
+            else:
+                if conn.in_transaction:
+                    await conn.execute("COMMIT;")
 
     async def init(self, schema_path: str | Path | None = DEFAULT_SCHEMA_PATH) -> Path:
         """Create the SQLite file if missing, enable WAL mode, and apply schema."""

@@ -3,3 +3,4 @@ uvicorn[standard]
 aiosqlite
 openai
 python-dotenv
+httpx
