@@ -189,9 +189,103 @@ class AgentRuntime:
         self._notify(turn_id)
         return int(row["seq_id"])
 
+    async def _repair_orphan_tool_calls(
+        self,
+        conn: Any,
+        session_id: str,
+        turn_id: str,
+        *,
+        tool_status: str,
+        message_text: str,
+        event_error: str,
+    ) -> int:
+        """Atomically insert placeholder role='tool' rows (and tool_fail events) for unanswered tool_call_ids."""
+        msg_cur = await conn.execute(
+            "SELECT step_idx, role, tool_calls_json, tool_call_id FROM messages WHERE turn_id = ? ORDER BY id ASC;",
+            (turn_id,),
+        )
+        turn_msgs = await msg_cur.fetchall()
+        answered = {m["tool_call_id"] for m in turn_msgs if m["role"] == "tool" and m["tool_call_id"]}
+
+        ev_cur = await conn.execute(
+            "SELECT payload_json FROM turn_events WHERE turn_id = ? AND event_type IN ('tool_done', 'tool_fail');",
+            (turn_id,),
+        )
+        completed_event_ids: set[str] = set()
+        for ev_row in await ev_cur.fetchall():
+            try:
+                ev_payload = json.loads(ev_row["payload_json"])
+            except json.JSONDecodeError:
+                continue
+            ev_tc_id = ev_payload.get("tool_call_id")
+            if ev_tc_id:
+                completed_event_ids.add(ev_tc_id)
+
+        repaired = 0
+        for m in turn_msgs:
+            if m["role"] != "assistant" or not m["tool_calls_json"]:
+                continue
+            for tc in json.loads(m["tool_calls_json"]):
+                tc_id = tc.get("id")
+                if not tc_id or tc_id in answered:
+                    continue
+                tc_name = (tc.get("function") or {}).get("name", "")
+                placeholder = _dumps({"status": tool_status, "message": message_text})
+                await conn.execute(
+                    "INSERT INTO messages (session_id, turn_id, step_idx, role, content, tool_call_id) "
+                    "VALUES (?, ?, ?, 'tool', ?, ?);",
+                    (session_id, turn_id, m["step_idx"], placeholder, tc_id),
+                )
+                if tc_id not in completed_event_ids:
+                    await conn.execute(
+                        "INSERT INTO turn_events (turn_id, event_type, payload_json) VALUES (?, 'tool_fail', ?);",
+                        (
+                            turn_id,
+                            _dumps({
+                                "tool_call_id": tc_id,
+                                "name": tc_name,
+                                "step_idx": m["step_idx"],
+                                "status": tool_status,
+                                "error": event_error,
+                            }),
+                        ),
+                    )
+                    completed_event_ids.add(tc_id)
+                answered.add(tc_id)
+                repaired += 1
+        return repaired
+
     async def _finalize_turn(self, turn_id: str, status: str, event_type: str, payload: dict[str, Any]) -> bool:
-        """Atomically transition a RUNNING turn to a terminal status and emit its terminal event."""
+        """Atomically repair orphan tool_calls (on CANCELLED/FAILED), transition RUNNING -> terminal, and emit terminal event."""
         async with self.db.transaction() as conn:
+            turn_cur = await conn.execute(
+                "SELECT session_id FROM turns WHERE turn_id = ? AND status = 'RUNNING';",
+                (turn_id,),
+            )
+            turn_row = await turn_cur.fetchone()
+            if turn_row is None:
+                return False
+            session_id = turn_row["session_id"]
+
+            if status in {"CANCELLED", "FAILED"}:
+                is_cancelled = status == "CANCELLED"
+                await self._repair_orphan_tool_calls(
+                    conn,
+                    session_id,
+                    turn_id,
+                    tool_status="cancelled" if is_cancelled else "error",
+                    message_text=(
+                        "Tool execution was cancelled."
+                        if is_cancelled
+                        else "Turn failed while tool execution was in progress."
+                    ),
+                    event_error=(
+                        "Tool execution was cancelled."
+                        if is_cancelled
+                        else str(payload.get("error") or "turn failed while tool was running")
+                    ),
+                )
+
             cur = await conn.execute(
                 "UPDATE turns SET status = ? WHERE turn_id = ? AND status = 'RUNNING';",
                 (status, turn_id),
@@ -255,40 +349,14 @@ class AgentRuntime:
                 )
                 if cur.rowcount == 0:
                     continue
-                msg_cur = await conn.execute(
-                    "SELECT step_idx, role, tool_calls_json, tool_call_id FROM messages WHERE turn_id = ? ORDER BY id ASC;",
-                    (turn_id,),
+                await self._repair_orphan_tool_calls(
+                    conn,
+                    session_id,
+                    turn_id,
+                    tool_status="error",
+                    message_text="Server restarted while tool execution was in progress.",
+                    event_error="server restarted while tool was running",
                 )
-                turn_msgs = await msg_cur.fetchall()
-                answered = {m["tool_call_id"] for m in turn_msgs if m["role"] == "tool" and m["tool_call_id"]}
-                for m in turn_msgs:
-                    if m["role"] != "assistant" or not m["tool_calls_json"]:
-                        continue
-                    for tc in json.loads(m["tool_calls_json"]):
-                        tc_id = tc.get("id")
-                        if not tc_id or tc_id in answered:
-                            continue
-                        tc_name = (tc.get("function") or {}).get("name", "")
-                        placeholder = _dumps({"status": "error", "message": "Server restarted while tool execution was in progress."})
-                        await conn.execute(
-                            "INSERT INTO messages (session_id, turn_id, step_idx, role, content, tool_call_id) "
-                            "VALUES (?, ?, ?, 'tool', ?, ?);",
-                            (session_id, turn_id, m["step_idx"], placeholder, tc_id),
-                        )
-                        await conn.execute(
-                            "INSERT INTO turn_events (turn_id, event_type, payload_json) VALUES (?, 'tool_fail', ?);",
-                            (
-                                turn_id,
-                                _dumps({
-                                    "tool_call_id": tc_id,
-                                    "name": tc_name,
-                                    "step_idx": m["step_idx"],
-                                    "status": "error",
-                                    "error": "server restarted while tool was running",
-                                }),
-                            ),
-                        )
-                        answered.add(tc_id)
                 await conn.execute(
                     "INSERT INTO turn_events (turn_id, event_type, payload_json) VALUES (?, 'error', ?);",
                     (turn_id, _dumps({"error": "server restarted while turn was running"})),
@@ -324,8 +392,8 @@ class AgentRuntime:
         active.task = asyncio.create_task(self._run_turn(active), name=f"turn-{turn_id}")
         return {"turn_id": turn_id, "session_id": session_id, "status": "RUNNING"}
 
-    async def request_cancel(self, turn_id: str) -> dict[str, Any] | None:
-        """Signal an active turn to cancel; idempotently return status for terminal turns."""
+    async def request_cancel(self, turn_id: str, *, timeout: float = 5.0) -> dict[str, Any] | None:
+        """Signal an active turn to cancel and wait for finalization; idempotently return status for terminal turns."""
         turn = await self.get_turn(turn_id)
         if turn is None:
             return None
@@ -334,7 +402,15 @@ class AgentRuntime:
         active = self._active_turns.get(turn_id)
         if active is not None:
             active.cancel_event.set()
-            return {"turn_id": turn_id, "status": "CANCELLING", "cancelled": True}
+            task = active.task
+            if task is not None and not task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+                except asyncio.TimeoutError:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                except Exception:
+                    pass
         refreshed = await self.get_turn(turn_id)
         status = refreshed["status"] if refreshed is not None else turn["status"]
         return {"turn_id": turn_id, "status": status, "cancelled": status == "CANCELLED"}
@@ -448,7 +524,7 @@ class AgentRuntime:
                 tc["id"] = f"call_{turn_id}_{step_idx}_{i}"
         return (full_text if full_text or not tool_calls else None), tool_calls
 
-    async def _run_single_tool(self, turn_id: str, step_idx: int, tc: dict[str, Any]) -> _ToolOutcome:
+    async def _run_single_tool(self, turn_id: str, step_idx: int, tc: dict[str, Any], cancel_event: asyncio.Event) -> _ToolOutcome:
         tc_id, name, raw_args = tc["id"], tc["function"]["name"], tc["function"].get("arguments", "")
         try:
             parsed_args: Any = json.loads(raw_args) if raw_args else {}
@@ -475,6 +551,9 @@ class AgentRuntime:
                 turn_id, step_idx, tc_id, name, "error", str(exc) or exc.__class__.__name__
             )
 
+        if cancel_event.is_set():
+            raise asyncio.CancelledError()
+
         await self._append_event(
             turn_id,
             "tool_done",
@@ -496,7 +575,7 @@ class AgentRuntime:
             ]
 
         tasks = [
-            asyncio.create_task(self._run_single_tool(turn_id, step_idx, tc), name=f"tool-{turn_id}-{step_idx}-{tc['id']}")
+            asyncio.create_task(self._run_single_tool(turn_id, step_idx, tc, cancel_event), name=f"tool-{turn_id}-{step_idx}-{tc['id']}")
             for tc in tool_calls
         ]
         cancel_task = asyncio.create_task(cancel_event.wait())
@@ -516,6 +595,11 @@ class AgentRuntime:
                     if pending:
                         await asyncio.gather(*pending, return_exceptions=True)
                     break
+        except asyncio.CancelledError:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            raise
         finally:
             if not cancel_task.done():
                 cancel_task.cancel()
@@ -583,7 +667,9 @@ class AgentRuntime:
                     raise _TurnCancelled()
                 step_idx += 1
         except (_TurnCancelled, asyncio.CancelledError):
-            await self._finalize_turn(turn_id, "CANCELLED", "turn_cancelled", {"status": "CANCELLED", "step_idx": step_idx})
+            await asyncio.shield(
+                self._finalize_turn(turn_id, "CANCELLED", "turn_cancelled", {"status": "CANCELLED", "step_idx": step_idx})
+            )
         except asyncio.TimeoutError:
             await self._finalize_turn(
                 turn_id, "FAILED", "error", {"error": f"LLM request timed out after {self.llm_timeout}s.", "step_idx": step_idx}
