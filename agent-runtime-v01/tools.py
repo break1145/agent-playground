@@ -17,6 +17,7 @@ LOCK_SLEEP_SECONDS = 5.0
 # In-memory idempotency cache for lock_seat (keyed by runtime-injected idempotency_key).
 # Populated only after lock_seat finishes successfully (not recorded if cancelled mid-sleep).
 _LOCK_IDEMPOTENCY_CACHE: dict[str, dict[str, Any]] = {}
+_LOCK_KEY_LOCKS: dict[str, asyncio.Lock] = {}
 
 TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
@@ -60,6 +61,7 @@ def make_idempotency_key(turn_id: str, step_idx: int, tool_call_id: str) -> str:
 def clear_lock_cache() -> None:
     """Clear in-memory lock_seat idempotency cache (useful for tests)."""
     _LOCK_IDEMPOTENCY_CACHE.clear()
+    _LOCK_KEY_LOCKS.clear()
 
 
 async def search_flights(origin: str, dest: str) -> dict[str, Any]:
@@ -89,31 +91,43 @@ async def lock_seat(flight_no: str, *, idempotency_key: str) -> dict[str, Any]:
         )
         return dict(cached)
 
-    logger.info(
-        "lock_seat started: flight_no=%s idempotency_key=%s (sleeping %.1fs)",
-        normalized,
-        idempotency_key,
-        LOCK_SLEEP_SECONDS,
-    )
-    await asyncio.sleep(LOCK_SLEEP_SECONDS)
+    lock = _LOCK_KEY_LOCKS.setdefault(idempotency_key, asyncio.Lock())
+    async with lock:
+        cached = _LOCK_IDEMPOTENCY_CACHE.get(idempotency_key)
+        if cached is not None:
+            logger.info(
+                "lock_seat idempotent cache hit: flight_no=%s idempotency_key=%s",
+                normalized,
+                idempotency_key,
+            )
+            return dict(cached)
 
-    flight = MOCK_FLIGHTS[normalized]
-    result = {
-        "status": "locked",
-        "flight_no": normalized,
-        "price": flight["price"],
-        "currency": flight["currency"],
-        "idempotency_key": idempotency_key,
-        "lock_id": f"lock_{normalized}_{idempotency_key}",
-    }
-    _LOCK_IDEMPOTENCY_CACHE[idempotency_key] = dict(result)
-    logger.info(
-        "lock_seat succeeded: flight_no=%s idempotency_key=%s lock_id=%s",
-        normalized,
-        idempotency_key,
-        result["lock_id"],
-    )
-    return result
+        logger.info(
+            "lock_seat started: flight_no=%s idempotency_key=%s (sleeping %.1fs)",
+            normalized,
+            idempotency_key,
+            LOCK_SLEEP_SECONDS,
+        )
+        await asyncio.sleep(LOCK_SLEEP_SECONDS)
+
+        flight = MOCK_FLIGHTS[normalized]
+        result = {
+            "status": "locked",
+            "flight_no": normalized,
+            "price": flight["price"],
+            "currency": flight["currency"],
+            "idempotency_key": idempotency_key,
+            "lock_id": f"lock_{normalized}_{idempotency_key}",
+        }
+        _LOCK_IDEMPOTENCY_CACHE[idempotency_key] = dict(result)
+        logger.info(
+            "lock_seat succeeded: flight_no=%s idempotency_key=%s lock_id=%s",
+            normalized,
+            idempotency_key,
+            result["lock_id"],
+        )
+        _LOCK_KEY_LOCKS.pop(idempotency_key, None)
+        return result
 
 
 async def dispatch_tool(

@@ -5,8 +5,10 @@ import json
 import logging
 import os
 import sqlite3
+import time
 from collections.abc import AsyncIterator, Coroutine
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, TypeVar
 from uuid import uuid4
 
@@ -66,6 +68,18 @@ def _dumps(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _extract_usage_metrics(usage: Any) -> dict[str, int]:
+    g = lambda o, k: o.get(k) if isinstance(o, dict) else getattr(o, k, None)
+    pt = int(g(usage, "prompt_tokens") or 0)
+    h = g(usage, "prompt_cache_hit_tokens")
+    if h is None:
+        d = g(usage, "prompt_tokens_details")
+        h = g(d, "cached_tokens") if d is not None else None
+    ht = int(h or 0)
+    m = g(usage, "prompt_cache_miss_tokens")
+    return {"prompt_tokens": pt, "prompt_cache_hit_tokens": ht, "prompt_cache_miss_tokens": int(m) if m is not None else max(0, pt - ht)}
+
+
 class AgentRuntime:
     """Async multi-hop agent runtime with SQLite persistence, SSE replay, and cancellation."""
 
@@ -80,6 +94,7 @@ class AgentRuntime:
         llm_timeout: float = DEFAULT_LLM_TIMEOUT,
         tool_timeout: float = DEFAULT_TOOL_TIMEOUT,
         heartbeat_seconds: float = DEFAULT_HEARTBEAT_SECONDS,
+        metrics_log_path: str | Path | None = None,
     ) -> None:
         self.db = db
         self._llm_client = llm_client
@@ -89,6 +104,7 @@ class AgentRuntime:
         self.llm_timeout = llm_timeout
         self.tool_timeout = tool_timeout
         self.heartbeat_seconds = heartbeat_seconds
+        self.metrics_log_path = Path(metrics_log_path) if metrics_log_path else None
         self._active_turns: dict[str, _ActiveTurn] = {}
         self._waiters: dict[str, set[asyncio.Event]] = {}
 
@@ -465,6 +481,9 @@ class AgentRuntime:
         self, turn_id: str, step_idx: int, messages: list[dict[str, Any]], cancel_event: asyncio.Event
     ) -> tuple[str | None, list[dict[str, Any]]]:
         client = self._get_llm_client()
+        req_start = time.perf_counter()
+        ttft_ms: float | None = None
+        usage: Any = None
         stream = await self._await_or_cancel(
             client.chat.completions.create(
                 model=self._get_model(),
@@ -472,6 +491,7 @@ class AgentRuntime:
                 tools=TOOLS_SCHEMA,
                 tool_choice="auto",
                 stream=True,
+                stream_options={"include_usage": True},
             ),
             cancel_event,
             timeout=self.llm_timeout,
@@ -485,11 +505,16 @@ class AgentRuntime:
                     chunk = await self._await_or_cancel(aiter.__anext__(), cancel_event, timeout=self.llm_timeout)
                 except StopAsyncIteration:
                     break
+                chunk_usage = getattr(chunk, "usage", None)
+                if chunk_usage is not None:
+                    usage = chunk_usage
                 choices = getattr(chunk, "choices", None) or []
                 delta = getattr(choices[0], "delta", None) if choices else None
                 if delta is None:
                     continue
                 piece = getattr(delta, "content", None)
+                if ttft_ms is None and (piece or getattr(delta, "tool_calls", None)):
+                    ttft_ms = round((time.perf_counter() - req_start) * 1000.0, 2)
                 if piece:
                     content_parts.append(piece)
                     await self._append_event(turn_id, "text_delta", {"delta": piece, "step_idx": step_idx})
@@ -514,6 +539,13 @@ class AgentRuntime:
                         await res
                 except Exception:
                     logger.debug("Error closing LLM stream for turn %s", turn_id, exc_info=True)
+
+        if usage is not None:
+            lp = self.metrics_log_path or (Path(x) if (x := os.getenv("LLM_METRICS_LOG_PATH")) else None)
+            if lp is not None:
+                lp.parent.mkdir(parents=True, exist_ok=True)
+                with lp.open("a", encoding="utf-8") as f:
+                    f.write(_dumps({"turn_id": turn_id, "step_idx": step_idx, "model": self._get_model(), **_extract_usage_metrics(usage), "ttft_ms": ttft_ms}) + "\n")
 
         if cancel_event.is_set():
             raise _TurnCancelled()
